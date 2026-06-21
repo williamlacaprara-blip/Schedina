@@ -32,7 +32,7 @@ def get_todays_fixtures():
     return fixtures
 
 # ============================================================
-# STEP 2 — Filtra solo le partite con abbastanza dati
+# STEP 2 — Filtra solo le partite con quote disponibili
 # ============================================================
 def filter_good_fixtures(fixtures):
     good = []
@@ -56,12 +56,12 @@ def filter_good_fixtures(fixtures):
                 "away": away,
                 "league": league_name,
                 "country": country,
-                "date": fixture.get("date", "")
+                "date": fixture.get("date", ""),
+                "has_odds": False
             })
     
     print(f"[INFO] Partite valide (non ancora iniziate): {len(good)}")
-    # Limita a 80 per non superare le request API gratuite
-    return good[:80]
+    return good
 
 # ============================================================
 # STEP 3 — Prendi statistiche e quote per ogni partita
@@ -69,7 +69,6 @@ def filter_good_fixtures(fixtures):
 def get_fixture_stats(fixture_id):
     headers = {"x-apisports-key": FOOTBALL_API_KEY}
     
-    # Quote bookmaker
     odds_resp = requests.get(
         f"{FOOTBALL_API_URL}/odds",
         headers=headers,
@@ -78,16 +77,21 @@ def get_fixture_stats(fixture_id):
     odds_data = odds_resp.json().get("response", [])
     
     odds_summary = {}
+    has_odds = False
+    
     if odds_data:
         bookmakers = odds_data[0].get("bookmakers", [])
         if bookmakers:
             bets = bookmakers[0].get("bets", [])
             for bet in bets:
                 if bet.get("name") == "Match Winner":
-                    for val in bet.get("values", []):
-                        odds_summary[val["value"]] = val["odd"]
+                    values = bet.get("values", [])
+                    if values:
+                        has_odds = True
+                        for val in values:
+                            odds_summary[val["value"]] = float(val["odd"])
     
-    return {"odds": odds_summary}
+    return {"odds": odds_summary, "has_odds": has_odds}
 
 # ============================================================
 # STEP 4 — Chiedi a Claude di analizzare e scegliere 3 partite
@@ -95,7 +99,6 @@ def get_fixture_stats(fixture_id):
 def analyze_with_claude(fixtures_with_stats):
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     
-    # Prepara il testo con tutte le partite
     partite_testo = ""
     for i, f in enumerate(fixtures_with_stats):
         odds = f.get("odds", {})
@@ -116,8 +119,8 @@ Hai davanti a te le partite di calcio di oggi con le relative quote.
 Il tuo compito è:
 1. Analizzare tutte le partite
 2. Scegliere ESATTAMENTE 3 partite dove l'esito è più prevedibile statisticamente
-3. Per ogni partita scegli l'esito migliore tra: 1 (vince casa), X (pareggio), 2 (vince trasferta), Over 2.5 (più di 2 gol), Under 2.5 (meno di 3 gol), Goal (entrambe segnano), No Goal (almeno una non segna)
-4. Scegli partite con quota tra 1.40 e 2.50 (alte probabilità, quota decente)
+3. Per ogni partita scegli l'esito migliore tra: 1 (vince casa), X (pareggio), 2 (vince trasferta), Over 2.5, Under 2.5, Goal, No Goal
+4. Scegli partite con quota tra 1.40 e 2.50
 
 Ecco le partite disponibili oggi:
 {partite_testo}
@@ -163,7 +166,6 @@ Rispondi SOLO con questo formato JSON esatto, senza nessun testo prima o dopo:
     risposta = message.content[0].text.strip()
     print(f"[INFO] Risposta Claude ricevuta")
     
-    # Pulizia risposta
     if "```json" in risposta:
         risposta = risposta.split("```json")[1].split("```")[0].strip()
     elif "```" in risposta:
@@ -225,7 +227,6 @@ def main():
     print(f"🚀 Avvio analisi schedina — {datetime.now()}")
     print("=" * 50)
     
-    # 1. Prendi partite di oggi
     fixtures = get_todays_fixtures()
     
     if not fixtures:
@@ -236,30 +237,37 @@ def main():
         })
         return
     
-    # 2. Filtra le partite valide
     good_fixtures = filter_good_fixtures(fixtures)
     
     if len(good_fixtures) < 3:
         print("[WARN] Meno di 3 partite valide trovate")
     
-    # 3. Prendi le quote per le prime 30 partite (per non esaurire le API)
     print("[INFO] Recupero quote partite...")
     fixtures_with_stats = []
-    for f in good_fixtures[:30]:
+    for f in good_fixtures:
         stats = get_fixture_stats(f["id"])
         f.update(stats)
-        fixtures_with_stats.append(f)
+        if f.get("has_odds", False):
+            fixtures_with_stats.append(f)
     
-    # 4. Analisi AI
+    print(f"[INFO] Partite con quote disponibili: {len(fixtures_with_stats)}")
+    
+    if len(fixtures_with_stats) < 3:
+        print("[WARN] Meno di 3 partite con quote trovate")
+        send_telegram({
+            "schedina": [],
+            "quota_totale": 0,
+            "messaggio": f"Solo {len(fixtures_with_stats)} partite con quote trovate oggi. Riprova domani!"
+        })
+        return
+    
     print("[INFO] Analisi con Claude AI in corso...")
     schedina_data = analyze_with_claude(fixtures_with_stats)
     
-    # 5. Calcola quota totale combinata
     quote = [e.get("quota", 1) for e in schedina_data.get("schedina", [])]
     quota_combinata = round(quote[0] * quote[1] * quote[2], 2) if len(quote) == 3 else 0
     schedina_data["quota_totale"] = quota_combinata
     
-    # 6. Invia su Telegram
     send_telegram(schedina_data)
     
     print("=" * 50)
